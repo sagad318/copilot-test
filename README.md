@@ -1,132 +1,132 @@
 # Padding Oracle Attack: Exploiting AES-CBC Error Responses
 
-A hands-on implementation and analysis of the **Padding Oracle Attack**
-against AES-CBC. It shows that a cryptographically strong cipher can be
-completely broken by a one-bit implementation leak — no key recovery,
-no math shortcut, just careful abuse of an error message.
+## 1. Introduction
 
-## Files
+Strong encryption does not guarantee a secure system. **AES** is
+cryptographically unbroken — yet a server using it correctly for
+encryption can still leak its entire data stream to an attacker who
+never learns the key, if it reveals even one bit of information about
+*why* a decryption failed. This project builds, exploits, and then
+patches exactly that scenario: the classic **Padding Oracle Attack**
+against **AES-CBC** with PKCS7 padding.
 
-| File                    | Role                                                              |
-|-------------------------|--------------------------------------------------------------------|
-| `crypto_utils.py`       | Shared AES-CBC + PKCS7 encrypt/decrypt helpers                     |
-| `vulnerable_server.py`  | Flask server that leaks padding validity via distinct responses   |
-| `oracle_attack.py`      | The attack: recovers plaintext byte-by-byte, no key needed         |
-| `patched_server.py`     | Countermeasure: identical response + constant-time, no leak        |
-| `test_patch.py`         | Re-runs the same attack against the patched server to prove it fails |
+The project is built around three independent roles communicating over
+real TCP sockets, simulating a small network:
 
-## 1. Background: AES-CBC decryption
+| Role | File | Behavior |
+|---|---|---|
+| **Server** | `server.py` | Multi-threaded; accepts any number of clients; validates PKCS7 padding and leaks the result |
+| **Client** | `client.py` | An ordinary, honest client — encrypts and sends a message, has no idea it's being watched |
+| **Attacker** | `attacker.py` | Passively sniffs the wire via a simulated network tap, then automatically exploits the leak |
+| **Patched server** | `secure_server.py` | Drop-in replacement for `server.py` that closes the leak entirely |
 
-For ciphertext blocks `C_1, C_2, ... C_n` with IV `C_0`:
+## 2. How it works
 
-```
-P_i = D_k(C_i) XOR C_{i-1}
-```
+### The vulnerability
+`server.py` decrypts every submitted ciphertext and checks its PKCS7
+padding, then responds with a **different status** depending on the
+result (`ok` vs `bad_padding`). It also mirrors every real client's
+ciphertext onto a network tap port (`TAP_PORT`) — standing in for a
+mirrored switch port, a compromised hub, or any MITM vantage point that
+lets an attacker see traffic without being an endpoint.
 
-`D_k` is AES decryption under the secret key `k`. After decrypting, the
-server strips **PKCS7 padding**: the last byte `b` of the plaintext says
-"the last `b` bytes are all equal to `b`" (e.g. `... 05 05 05 05 05`).
-If that isn't true, the padding is invalid and decryption should fail.
+### The attack
+`attacker.py` attaches to the tap and waits silently. The instant it
+sees a client's ciphertext go by, it automatically opens its own
+connection to the server and runs the full **byte-by-byte padding
+oracle attack**:
 
-## 2. The vulnerability
+For AES-CBC, `P_i = D_k(C_i) XOR C_{i-1}`. By forging a fake previous
+block and brute-forcing one byte at a time (256 guesses per byte,
+exploiting the server's "valid padding?" answer), the attacker recovers
+`D_k(C_i)` for every block — without ever touching the key `k` — which
+is enough to reconstruct the complete plaintext.
 
-`vulnerable_server.py` exposes `POST /decrypt`. It decrypts whatever
-ciphertext it's given and tells the caller, via a **different HTTP
-status/body**, whether PKCS7 padding was valid:
+> **Important distinction:** this attack never recovers the AES key.
+> Every oracle answer only ever reveals `D_k(block) XOR (a value the
+> attacker chose)`, mathematically never `k` itself. What it does give
+> the attacker is the *complete plaintext* of any intercepted message —
+> and the power to forge new valid ciphertexts without the key — which
+> in practice is just as damaging.
 
-- Valid padding → `200 {"status": "ok"}`
-- Invalid padding → `400 {"status": "bad_padding"}`
+### The fix
+`secure_server.py` keeps the same protocol and the same network-tap
+exposure (the attacker can still sniff every byte of traffic), but
+**closes the oracle**: every request gets the exact same response,
+regardless of whether padding was valid, invalid, or the input was
+garbage — with timing floored so elapsed time can't leak the answer
+either.
 
-It never returns the plaintext. That single yes/no bit turns out to be
-enough.
+## 3. Running it
 
-## 3. The attack
-
-For a target ciphertext block `C_i`, the attacker forges a fake previous
-block `C'_{i-1}` and asks the oracle whether `D_k(C_i) XOR C'_{i-1}` has
-valid padding. Working from the **last byte backwards**:
-
-1. Try all 256 values for the forged last byte, looking for a padding
-   value of `0x01` to come out valid.
-2. The guess that works reveals `intermediate_byte = guess XOR 0x01`
-   (`intermediate_byte` is `D_k(C_i)` at that position — a value the
-   attacker never had access to before).
-3. Once a byte is known, the attacker can force padding `0x02`, `0x03`,
-   ... for the remaining positions, moving one byte at a time toward
-   the front of the block.
-4. `plaintext_byte = intermediate_byte XOR C_{i-1}[pos]` (the **real**
-   previous block, not the forged one) gives the actual plaintext byte.
-
-Repeating this per block recovers the full plaintext — `256 × 16 = 4096`
-oracle queries worst case per block, with zero knowledge of the AES
-key. `oracle_attack.py` implements exactly this, including the standard
-false-positive guard for the last byte (where `02 02` can masquerade as
-`01`).
-
-### Running it
+Install the one dependency first:
 
 ```bash
-# terminal 1
-python3 vulnerable_server.py
-
-# terminal 2
-python3 oracle_attack.py
+pip install -r requirements.txt
 ```
 
-Output (confirmed working in this project):
+Each command below runs in its own terminal.
 
-```
-RECOVERED PLAINTEXT (attacker never had the key):
-The flag is: CTF{p4dd1ng_0r4cl3_pwn3d}
-```
+```bash
+# Terminal 1 — start the vulnerable server
+python3 server.py
 
-The attacker's HTTP client never saw the key or the plaintext directly
-from the server — every byte was reconstructed purely from 200-vs-400
-responses.
+# Terminal 2 — start the attacker (sniffs + auto-exploits)
+python3 attacker.py
 
-## 4. The fix
-
-`patched_server.py` still decrypts internally (a real service needs to
-know whether processing succeeded), but it **throws away that result**
-before building the HTTP response:
-
-- Every request — valid padding, invalid padding, garbage hex, wrong
-  length — gets the exact same status code and JSON body:
-  `202 {"status": "received"}`.
-- Response timing is padded to a fixed floor (`MIN_RESPONSE_TIME`) so a
-  timing side-channel can't reopen the same hole in place of the status
-  code.
-
-Re-running the identical attack logic against this server
-(`test_patch.py`) fails immediately — there is no longer any
-attacker-observable signal to brute-force against:
-
-```
-Valid ciphertext    -> status=202
-Tampered ciphertext -> status=202, body={'status': 'received'}
-Attack FAILED as expected: Oracle attack failed at byte position 15
+# Terminal 3, 4, 5... — run as many clients as you want, any time
+python3 client.py
+python3 client.py alice "Transfer 500 dollars to account 7788"
+python3 client.py bob "My password is SuperSecret123"
 ```
 
-### A note on "real" production fixes
+Every client run is picked up by the server as an independent thread,
+and every one is automatically intercepted and decrypted live by the
+attacker — no manual steps, no re-running anything.
 
-Making the error message generic is the textbook fix for this
-assignment, but the more robust real-world answer is to stop doing
-"decrypt-then-check-padding" on attacker-controlled ciphertext at all:
+To see the fix in action, swap `server.py` for `secure_server.py` and
+repeat — `attacker.py` and `client.py` need no changes at all.
 
-- Use an **authenticated** mode like **AES-GCM**, or
-- **Encrypt-then-MAC** (HMAC over the ciphertext, verified *before* any
-  decryption is attempted).
+## 4. Result
 
-Either way, a tampered ciphertext is rejected at the authentication
-step, before AES-CBC decryption (and therefore padding checking) ever
-runs — closing the oracle structurally instead of just hiding its
-output.
+**Against the vulnerable server** — confirmed working in this project:
 
-## 5. Takeaway
+```
+[attacker] *** intercepted traffic from 'alice' (64 bytes) ***
+[attacker] SUCCESS in 0.3s and 4096 queries max/block — the AES key was never needed.
+[attacker]   plaintext : 'Transfer 500 dollars to account 7788'
 
-AES itself was never attacked here. The break came entirely from an
-`implementation detail` — a distinguishable error response — layered
-on top of a textbook-correct cipher. This is the recurring lesson of
-padding oracle attacks (and the real-world incidents they're named
-after, e.g. against ASP.NET and various TLS/SSL implementations): crypto
-is only as strong as the code paths around it.
+[attacker] *** intercepted traffic from 'bob' (48 bytes) ***
+[attacker] SUCCESS in 0.1s — the AES key was never needed.
+[attacker]   plaintext : 'My password is SuperSecret123'
+```
+
+**Against the patched server** — same client, same sniffing, attack fails:
+
+```
+[attacker] *** intercepted traffic from 'alice' (64 bytes) ***
+[attacker] attack failed: oracle attack failed at byte position 15
+```
+
+The attacker still sees every byte of ciphertext cross the wire in both
+cases. The only thing that changed is whether the server's *response*
+leaks anything about it — proving the vulnerability was never in AES,
+but in one implementation detail around it.
+
+## 5. Real-world note
+
+Hiding the error message, as `secure_server.py` does, is the standard
+teaching fix. The more robust production answer is to stop doing
+"decrypt-then-check-padding" on attacker-controlled ciphertext at all —
+use an **authenticated mode (AES-GCM)** or **encrypt-then-MAC**, so a
+tampered ciphertext is rejected during authentication, *before*
+AES-CBC decryption (and therefore padding checking) ever runs. That
+closes the oracle structurally instead of just hiding its output.
+
+## 6. Conclusion
+
+AES itself was never attacked. The entire break came from a single
+observable bit — "was the padding valid?" — layered on top of a
+textbook-correct cipher. This is the recurring lesson behind real-world
+padding oracle incidents (ASP.NET, several TLS/SSL stacks, and more):
+cryptographic strength is only as good as the code paths surrounding it.
